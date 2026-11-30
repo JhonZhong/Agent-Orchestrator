@@ -1,0 +1,7 @@
+default_adapter: codex
+max_concurrency: 1
+max_retries: 2
+wall_timeout_sec: 1200
+idle_timeout_sec: 300
+lease_ttl_sec: 1500
+max_diff_chars: 24000

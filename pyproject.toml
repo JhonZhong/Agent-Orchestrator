@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-orchestrator"
+version = "0.1.0"
+description = "Local Agent Orchestrator with SQLite state machine, Git Worktree isolation, and MCP server"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.2.0",
+    "pyyaml>=6.0.2",
+    "jsonschema>=4.23.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+orchestrator-mcp = "agent_orchestrator.mcp_server:main"
+orchestrator-cli = "agent_orchestrator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_orchestrator"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

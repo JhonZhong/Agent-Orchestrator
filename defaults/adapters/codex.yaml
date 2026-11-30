@@ -1,0 +1,32 @@
+name: codex
+# Uses `codex` from PATH by default; override with an absolute path in ~/.agent-orchestrator/adapters/codex.yaml if needed.
+executable: "codex"
+version_args:
+  - "--version"
+help_probe_args:
+  - "exec"
+  - "--help"
+required_help_tokens:
+  - "--output-schema"
+  - "--output-last-message"
+  - "--ephemeral"
+  - "--sandbox"
+  - "--cd"
+exec_args_template:
+  - "exec"
+  - "--cd"
+  - "{worktree_path}"
+  - "--sandbox"
+  - "workspace-write"
+  - "--ephemeral"
+  - "--color"
+  - "never"
+  - "--json"
+  - "--output-schema"
+  - "{schema_path}"
+  - "--output-last-message"
+  - "{result_path}"
+  - "-"
+optional_model_flag: "--model"
+wall_timeout_sec: 1200
+idle_timeout_sec: 300
