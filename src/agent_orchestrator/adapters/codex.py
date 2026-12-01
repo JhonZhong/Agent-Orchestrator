@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import load_adapter_cache, save_adapter_cache
+from ..event_parser import parse_attempt_log
 from ..models import (
     AdapterCapabilities,
     PreflightResult,
@@ -178,7 +179,26 @@ class CodexAdapter(AgentAdapter):
             # Insert optional --model right after the subcommand ("exec").
             insert_at = 1 if args and args[0] == "exec" else 0
             args[insert_at:insert_at] = [model_flag, ctx.model]
+
+        reasoning_key = str(self.config.get("optional_reasoning_config_key") or "model_reasoning_effort")
+        if ctx.reasoning_effort:
+            insert_at = 1 if args and args[0] == "exec" else 0
+            args[insert_at:insert_at] = ["-c", f"{reasoning_key}={ctx.reasoning_effort}"]
+
+        if ctx.sandbox_override:
+            for idx, tok in enumerate(args):
+                if tok == "--sandbox" and idx + 1 < len(args):
+                    args[idx + 1] = ctx.sandbox_override
+                    break
         return args
+
+    def build_command(self, ctx: TaskExecutionContext, exe_path: Path | None = None) -> list[str]:
+        """Build full argv list for Codex execution."""
+        resolved_exe = exe_path or resolve_executable(self._executable_setting())
+        args = self.build_exec_args(ctx)
+        if resolved_exe is None:
+            return [self._executable_setting(), *args]
+        return prepare_command(resolved_exe, args)
 
     def run(self, ctx: TaskExecutionContext) -> RawExecutionOutput:
         pf = self.preflight(force=False)
@@ -195,8 +215,7 @@ class CodexAdapter(AgentAdapter):
             if default_schema.is_file():
                 shutil.copy2(default_schema, ctx.schema_path)
 
-        args = self.build_exec_args(ctx)
-        cmd = prepare_command(exe_path, args)
+        cmd = self.build_command(ctx, exe_path=exe_path)
         wall_timeout = int(self.config.get("wall_timeout_sec") or ctx.wall_timeout_sec)
         idle_timeout = int(self.config.get("idle_timeout_sec") or ctx.idle_timeout_sec)
 
@@ -211,8 +230,11 @@ class CodexAdapter(AgentAdapter):
             cancel_event=ctx.cancel_event,
             extra_env=ctx.extra_env,
         )
+        parsed = parse_attempt_log(ctx.log_path, self.name, requested_model=ctx.model)
         return RawExecutionOutput(
             process_result=proc_res,
             adapter_name=self.name,
             adapter_version=pf.version,
+            command_argv=cmd,
+            resolved_model=str(parsed.get("resolved_model") or ""),
         )

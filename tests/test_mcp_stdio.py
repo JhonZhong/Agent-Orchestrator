@@ -32,13 +32,24 @@ def test_mcp_stdio_server_tools_and_plan_snapshot(isolated_home: Path, temp_repo
                 tools_res = await session.list_tools()
                 tool_names = sorted(t.name for t in tools_res.tools)
                 assert tool_names == [
+                    "app_ack_notification",
+                    "app_dispatch_ready",
+                    "app_get_board_state",
+                    "app_get_task_debug",
+                    "app_list_runs",
+                    "app_task_action",
+                    "app_update_settings",
                     "orchestrator_cancel_or_cleanup",
+                    "orchestrator_dispatch_ready",
                     "orchestrator_dispatch_task",
                     "orchestrator_get_snapshot",
                     "orchestrator_get_task_review",
+                    "orchestrator_open_board",
                     "orchestrator_preflight",
+                    "orchestrator_run_review",
                     "orchestrator_submit_plan",
                     "orchestrator_submit_review",
+                    "orchestrator_wait_any",
                     "orchestrator_wait_task",
                 ]
 

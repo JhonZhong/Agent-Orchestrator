@@ -134,10 +134,12 @@ class TaskExecutionContext:
     result_path: Path
     log_path: Path
     model: str | None = None
+    reasoning_effort: str | None = None
     wall_timeout_sec: int = 1200
     idle_timeout_sec: int = 300
     on_pid: Callable[[int], None] | None = None
     cancel_event: threading.Event | None = None
+    sandbox_override: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
     mock_behavior: dict[str, Any] = field(default_factory=dict)
 
@@ -149,3 +151,5 @@ class RawExecutionOutput:
     process_result: ProcessRunResult
     adapter_name: str
     adapter_version: str
+    command_argv: list[str] = field(default_factory=list)
+    resolved_model: str = ""

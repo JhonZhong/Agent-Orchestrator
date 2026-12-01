@@ -1,5 +1,11 @@
 default_adapter: codex
-max_concurrency: 1
+default_model: null
+default_reasoning_effort: null
+reviewer_adapter: codex
+reviewer_model: null
+auto_review: false
+auto_rework: false
+max_concurrency: 2
 max_retries: 2
 wall_timeout_sec: 1200
 idle_timeout_sec: 300

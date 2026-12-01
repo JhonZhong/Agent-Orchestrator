@@ -57,17 +57,74 @@ class MockAdapter(AgentAdapter):
     def run(self, ctx: TaskExecutionContext) -> RawExecutionOutput:
         orch_dir = ctx.worktree_path / ".orchestrator"
         orch_dir.mkdir(parents=True, exist_ok=True)
-        (orch_dir / "prompt.md").write_text(ctx.prompt, encoding="utf-8")
 
         behavior = dict(self.config.get("default_behavior") or {})
         behavior.update(ctx.mock_behavior or {})
 
-        mode = behavior.get("mode", "success")
+        mode = str(behavior.get("mode", "success"))
+        is_review = mode.startswith("review_") or bool(behavior.get("is_review"))
+        (orch_dir / ("review-prompt.md" if is_review else "prompt.md")).write_text(
+            ctx.prompt, encoding="utf-8"
+        )
+
+        sleep_sec = float(behavior.get("sleep_sec", 0.0) or 0.0)
         target_file = str(behavior.get("file", "src/output.txt"))
         content = str(behavior.get("content", f"Completed {ctx.task_id}\n"))
         commit = bool(behavior.get("commit", True))
         write_result = bool(behavior.get("write_result", True))
         invalid_result = bool(behavior.get("invalid_result", False))
+
+        if is_review:
+            if mode == "review_invalid":
+                ctx.result_path.write_text("{not valid json", encoding="utf-8")
+            else:
+                decision_map = {
+                    "review_approve": "approve",
+                    "review_request_changes": "request_changes",
+                    "review_needs_human": "needs_human",
+                }
+                decision = str(behavior.get("decision") or decision_map.get(mode, "approve"))
+                issues = behavior.get("issues")
+                if issues is None:
+                    issues = (
+                        [{"severity": "blocker", "file": target_file, "message": "Mock blocker issue"}]
+                        if decision != "approve"
+                        else []
+                    )
+                review_payload = {
+                    "decision": decision,
+                    "summary": str(behavior.get("summary") or f"Mock review ({decision}) for {ctx.task_id}"),
+                    "issues": issues,
+                    "tests_verified": behavior.get("tests_verified")
+                    or [{"command": "pytest", "passed": decision == "approve", "notes": "mock verify"}],
+                    "feedback": str(behavior.get("feedback") or f"Mock review feedback: {decision}"),
+                }
+                ctx.result_path.write_text(
+                    json.dumps(review_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+
+            py_cmd = (
+                f"import sys, time; data = sys.stdin.read(); "
+                f"{f'time.sleep({sleep_sec}); ' if sleep_sec > 0 else ''}"
+                f"print(f'review_stdin_len={{len(data)}}')"
+            )
+            proc_res = run_process_with_timeouts(
+                cmd=[sys.executable, "-c", py_cmd],
+                cwd=ctx.worktree_path,
+                stdin_text=ctx.prompt,
+                log_path=ctx.log_path,
+                wall_timeout_sec=ctx.wall_timeout_sec,
+                idle_timeout_sec=ctx.idle_timeout_sec,
+                on_pid=ctx.on_pid,
+                cancel_event=ctx.cancel_event,
+            )
+            return RawExecutionOutput(
+                proc_res,
+                self.name,
+                "mock-0.1",
+                command_argv=[sys.executable, "mock-reviewer", ctx.task_id],
+                resolved_model=ctx.model or "mock-reviewer-default",
+            )
 
         if mode == "hang":
             # Spawn a Python child + grandchild that sleep quietly to test idle timeout + tree kill.
@@ -86,7 +143,13 @@ class MockAdapter(AgentAdapter):
                 on_pid=ctx.on_pid,
                 cancel_event=ctx.cancel_event,
             )
-            return RawExecutionOutput(proc_res, self.name, "mock-0.1")
+            return RawExecutionOutput(
+                proc_res,
+                self.name,
+                "mock-0.1",
+                command_argv=[sys.executable, "mock-hang", ctx.task_id],
+                resolved_model=ctx.model or "mock-default",
+            )
 
         if mode == "fail":
             proc_res = run_process_with_timeouts(
@@ -99,7 +162,13 @@ class MockAdapter(AgentAdapter):
                 on_pid=ctx.on_pid,
                 cancel_event=ctx.cancel_event,
             )
-            return RawExecutionOutput(proc_res, self.name, "mock-0.1")
+            return RawExecutionOutput(
+                proc_res,
+                self.name,
+                "mock-0.1",
+                command_argv=[sys.executable, "mock-fail", ctx.task_id],
+                resolved_model=ctx.model or "mock-default",
+            )
 
         # Write target file(s) and optionally commit via a short subprocess so on_pid/logs work identically.
         files_to_write: list[tuple[str, str]] = [(target_file, content)]
@@ -113,12 +182,21 @@ class MockAdapter(AgentAdapter):
 
         if commit:
             subprocess.run(["git", "add", "-A"], cwd=str(ctx.worktree_path), check=True)
-            subprocess.run(
-                ["git", "commit", "-m", f"mock: {ctx.task_id}"],
-                cwd=str(ctx.worktree_path),
-                check=True,
-                capture_output=True,
+            has_staged = (
+                subprocess.run(
+                    ["git", "diff", "--cached", "--quiet"],
+                    cwd=str(ctx.worktree_path),
+                    check=False,
+                ).returncode
+                != 0
             )
+            if has_staged:
+                subprocess.run(
+                    ["git", "commit", "-m", f"mock: {ctx.task_id}"],
+                    cwd=str(ctx.worktree_path),
+                    check=True,
+                    capture_output=True,
+                )
 
         if write_result:
             if invalid_result:
@@ -138,8 +216,13 @@ class MockAdapter(AgentAdapter):
                     json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
 
+        py_cmd = (
+            f"import sys, time; data = sys.stdin.read(); "
+            f"{f'time.sleep({sleep_sec}); ' if sleep_sec > 0 else ''}"
+            f"print(f'stdin_len={{len(data)}}')"
+        )
         proc_res = run_process_with_timeouts(
-            cmd=[sys.executable, "-c", "import sys; data = sys.stdin.read(); print(f'stdin_len={len(data)}')"],
+            cmd=[sys.executable, "-c", py_cmd],
             cwd=ctx.worktree_path,
             stdin_text=ctx.prompt,
             log_path=ctx.log_path,
@@ -148,4 +231,10 @@ class MockAdapter(AgentAdapter):
             on_pid=ctx.on_pid,
             cancel_event=ctx.cancel_event,
         )
-        return RawExecutionOutput(proc_res, self.name, "mock-0.1")
+        return RawExecutionOutput(
+            proc_res,
+            self.name,
+            "mock-0.1",
+            command_argv=[sys.executable, "mock-worker", ctx.task_id],
+            resolved_model=ctx.model or "mock-default",
+        )

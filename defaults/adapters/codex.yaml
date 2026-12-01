@@ -28,5 +28,10 @@ exec_args_template:
   - "{result_path}"
   - "-"
 optional_model_flag: "--model"
+optional_reasoning_config_key: "model_reasoning_effort"
+suggested_models:
+  - "gpt-6.2-astra"
+  - "gpt-5.3-codex"
+  - "o4-mini"
 wall_timeout_sec: 1200
 idle_timeout_sec: 300

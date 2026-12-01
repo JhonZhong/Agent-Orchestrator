@@ -64,6 +64,18 @@ def load_global_config(home: Path) -> dict[str, Any]:
     return data
 
 
+def save_global_config(home: Path, data: dict[str, Any]) -> None:
+    """Persist global orchestrator config.yaml atomically."""
+    cfg_path = home / "config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cfg_path.with_suffix(".yaml.tmp")
+    tmp_path.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    tmp_path.replace(cfg_path)
+
+
 def load_adapter_config(home: Path, adapter_name: str) -> dict[str, Any]:
     """Load adapter YAML configuration from <home>/adapters/<adapter_name>.yaml."""
     cfg_path = home / "adapters" / f"{adapter_name}.yaml"
