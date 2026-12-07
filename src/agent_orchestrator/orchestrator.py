@@ -26,6 +26,13 @@ from .config import (
 from .contract import evaluate_contract
 from .db import ProjectDB
 from .event_parser import parse_attempt_log, resolve_codex_defaults
+from .integration import (
+    collect_delivery_summary,
+    ensure_integration_branch,
+    load_integration_test_commands,
+    run_integration_merge,
+    snapshot_dirty_worktree,
+)
 from .models import ContractStatus, RunStatus, TaskExecutionContext, TaskStatus
 from .scope import has_scope_conflict
 from .windows_proc import is_pid_alive, kill_process_tree
@@ -57,8 +64,10 @@ class Orchestrator:
         self._jobs_lock = threading.Lock()
         self._state_cond = threading.Condition(self._jobs_lock)
         self._dispatch_lock = threading.RLock()
+        self._integration_lock = threading.Lock()
         self._active_jobs: dict[tuple[str, str, str], _ActiveJob] = {}
         self._active_reviews: dict[tuple[str, str, str], _ActiveJob] = {}
+        self._active_integrations: dict[tuple[str, str, str], _ActiveJob] = {}
         self._mock_behaviors: dict[str, dict[str, Any]] = {}
 
     def set_mock_behavior(self, task_id: str, behavior: dict[str, Any]) -> None:
@@ -92,6 +101,15 @@ class Orchestrator:
                 if pk == pkey and rid == run_id and not job.done_event.is_set()
             )
 
+    def _active_integration_ids_for_run(self, repo_root: Path, run_id: str) -> list[str]:
+        pkey = self._project_key(repo_root)
+        with self._jobs_lock:
+            return sorted(
+                tid
+                for (pk, rid, tid), job in self._active_integrations.items()
+                if pk == pkey and rid == run_id and not job.done_event.is_set()
+            )
+
     def _emit_needs_human_notification(
         self, db: ProjectDB, run_id: str, task_id: str, code: str, message: str
     ) -> int:
@@ -117,6 +135,7 @@ class Orchestrator:
         base_branch: str | None = None,
         auto_review: bool | None = None,
         auto_rework: bool | None = None,
+        auto_integrate: bool | None = None,
     ) -> dict[str, Any]:
         repo_root, _, db = self._get_db(repo_path)
         plan_schema = load_schema(self.home, "task_plan.schema.json")
@@ -124,6 +143,9 @@ class Orchestrator:
 
         branch = base_branch or get_current_branch(repo_root)
         run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        integration_branch = ensure_integration_branch(
+            repo_root, branch, f"orch/{run_id}/integration"
+        )
         default_adapter = str(self.global_config.get("default_adapter", "codex"))
         default_max_retries = int(self.global_config.get("max_retries", 2))
         eff_auto_review = (
@@ -136,6 +158,11 @@ class Orchestrator:
             if auto_rework is not None
             else bool(self.global_config.get("auto_rework", False))
         )
+        eff_auto_integrate = (
+            bool(auto_integrate)
+            if auto_integrate is not None
+            else bool(self.global_config.get("auto_integrate", False))
+        )
 
         db.create_run_with_tasks(
             run_id=run_id,
@@ -147,15 +174,19 @@ class Orchestrator:
             default_max_retries=default_max_retries,
             auto_review=eff_auto_review,
             auto_rework=eff_auto_rework,
+            integration_branch=integration_branch,
+            auto_integrate=eff_auto_integrate,
         )
         created_tasks = db.list_tasks(run_id)
         return {
             "run_id": run_id,
             "repo_path": str(repo_root),
             "base_branch": branch,
+            "integration_branch": integration_branch,
             "goal": goal,
             "auto_review": eff_auto_review,
             "auto_rework": eff_auto_rework,
+            "auto_integrate": eff_auto_integrate,
             "tasks": [
                 {
                     "id": t["task_id"],
@@ -185,6 +216,7 @@ class Orchestrator:
 
         tasks = db.list_tasks(run["run_id"])
         active_reviews = set(self._active_review_ids_for_run(repo_root, run["run_id"]))
+        active_integrations = set(self._active_integration_ids_for_run(repo_root, run["run_id"]))
         codex_defaults = resolve_codex_defaults()
         cfg_default_model = self.global_config.get("default_model")
         cfg_default_effort = self.global_config.get("default_reasoning_effort")
@@ -292,22 +324,38 @@ class Orchestrator:
                     "scope_violations": latest_attempt["scope_violations"] if latest_attempt else [],
                     "latest_feedback": reviews[-1]["feedback"] if reviews else None,
                     "latest_review": reviews[-1] if reviews else None,
+                    "latest_integration": db.get_latest_integration(run["run_id"], t["task_id"]),
                     "is_reviewing": t["task_id"] in active_reviews,
+                    "is_integrating": t["task_id"] in active_integrations,
                 }
+            )
+
+        delivery_summary = None
+        if (
+            run["status"] == RunStatus.COMPLETED.value
+            and run.get("integration_branch")
+            and any(t["status"] == TaskStatus.MERGED.value for t in summary_tasks)
+        ):
+            delivery_summary = collect_delivery_summary(
+                repo_root, run["base_branch"], str(run["integration_branch"])
             )
 
         return {
             "repo_path": str(repo_root),
             "max_concurrency": int(self.global_config.get("max_concurrency", 2)),
             "active_reviews": sorted(active_reviews),
+            "active_integrations": sorted(active_integrations),
             "notifications": db.list_notifications(run["run_id"], unacknowledged_only=True),
+            "delivery_summary": delivery_summary,
             "run": {
                 "run_id": run["run_id"],
                 "base_branch": run["base_branch"],
+                "integration_branch": run.get("integration_branch"),
                 "goal": run["goal"],
                 "status": run["status"],
                 "auto_review": bool(run.get("auto_review", 0)),
                 "auto_rework": bool(run.get("auto_rework", 0)),
+                "auto_integrate": bool(run.get("auto_integrate", 0)),
                 "created_at": run["created_at"],
                 "updated_at": run["updated_at"],
             },
@@ -439,12 +487,21 @@ class Orchestrator:
                 }
 
             wt_path = rt_dir / "wt" / task["task_id"]
+            int_branch = run.get("integration_branch")
+            base_ref = (
+                ensure_integration_branch(repo_root, run["base_branch"], str(int_branch))
+                if int_branch
+                else run["base_branch"]
+            )
+            latest_int = db.get_latest_integration(run_id, task["task_id"])
+            reset_branch = bool(latest_int and latest_int.get("status") == "CONFLICT")
             branch_name = create_worktree(
                 repo_path=repo_root,
-                base_branch=run["base_branch"],
+                base_branch=base_ref,
                 run_id=run_id,
                 task_id=task["task_id"],
                 worktree_path=wt_path,
+                reset_branch=reset_branch,
             )
 
             orch_dir = wt_path / ".orchestrator"
@@ -552,7 +609,7 @@ class Orchestrator:
                     raw_out = adapter.run(ctx)
                     max_diff_chars = int(self.global_config.get("max_diff_chars", 24000))
                     git_facts, _ = collect_git_facts(
-                        wt_path, run["base_branch"], task["scope"], max_diff_chars=max_diff_chars
+                        wt_path, base_ref, task["scope"], max_diff_chars=max_diff_chars
                     )
                     report = evaluate_contract(raw_out, git_facts, result_path, schema_obj)
                     parsed_log = parse_attempt_log(
@@ -753,17 +810,17 @@ class Orchestrator:
         if job is not None:
             finished = job.done_event.wait(timeout=clamped)
 
-        # If auto_review started a review job right as the worker finished, wait for it too.
+        # If auto_review or auto_integrate started downstream jobs right as the worker finished, wait for them too.
         while finished:
             with self._jobs_lock:
-                rev_job = self._active_reviews.get(job_key)
-            if rev_job is None:
+                follow_job = self._active_reviews.get(job_key) or self._active_integrations.get(job_key)
+            if follow_job is None:
                 break
             rem = deadline - time.monotonic()
             if rem <= 0:
                 finished = False
                 break
-            finished = rev_job.done_event.wait(timeout=rem)
+            finished = follow_job.done_event.wait(timeout=rem)
             if not finished:
                 break
 
@@ -860,7 +917,7 @@ class Orchestrator:
         pkey = self._project_key(repo_root)
         deadline = time.monotonic() + clamped
 
-        def _current_active() -> tuple[set[str], set[str]]:
+        def _current_active() -> tuple[set[str], set[str], set[str]]:
             w = {
                 tid
                 for (pk, rid, tid), j in self._active_jobs.items()
@@ -871,16 +928,26 @@ class Orchestrator:
                 for (pk, rid, tid), j in self._active_reviews.items()
                 if pk == pkey and rid == run_id and not j.done_event.is_set()
             }
-            return w, r
+            i = {
+                tid
+                for (pk, rid, tid), j in self._active_integrations.items()
+                if pk == pkey and rid == run_id and not j.done_event.is_set()
+            }
+            return w, r, i
 
         completed_wait = True
         with self._jobs_lock:
-            init_w, init_r = _current_active()
-            if init_w or init_r:
+            init_w, init_r, init_i = _current_active()
+            if init_w or init_r or init_i:
                 completed_wait = False
                 while True:
-                    cur_w, cur_r = _current_active()
-                    if (init_w - cur_w) or (init_r - cur_r) or (not cur_w and not cur_r):
+                    cur_w, cur_r, cur_i = _current_active()
+                    if (
+                        (init_w - cur_w)
+                        or (init_r - cur_r)
+                        or (init_i - cur_i)
+                        or (not cur_w and not cur_r and not cur_i)
+                    ):
                         completed_wait = True
                         break
                     rem = deadline - time.monotonic()
@@ -890,12 +957,13 @@ class Orchestrator:
 
         snap = self.get_snapshot(str(repo_root), run_id=run_id)
         with self._jobs_lock:
-            rem_w, rem_r = _current_active()
+            rem_w, rem_r, rem_i = _current_active()
         return {
             "run_id": run_id,
             "completed_wait": completed_wait,
             "active_task_ids": sorted(rem_w),
             "active_review_task_ids": sorted(rem_r),
+            "active_integration_task_ids": sorted(rem_i),
             "tasks_summary": [
                 {"id": t["id"], "status": t["status"], "retry_count": t["retry_count"]}
                 for t in snap.get("tasks", [])
@@ -1158,8 +1226,9 @@ class Orchestrator:
 
         if wt_path and wt_path.exists():
             max_diff_chars = int(self.global_config.get("max_diff_chars", 24000))
+            base_ref = str(run.get("integration_branch") or run["base_branch"])
             facts, diff_text = collect_git_facts(
-                wt_path, run["base_branch"], task["scope"], max_diff_chars=max_diff_chars
+                wt_path, base_ref, task["scope"], max_diff_chars=max_diff_chars
             )
             git_facts_dict = facts.to_dict()
             scope_violations = facts.scope_violations
@@ -1232,11 +1301,20 @@ class Orchestrator:
             db.update_task_fields(run_id, task_id, status=TaskStatus.APPROVED.value, last_error=None)
             newly_ready = db.unlock_ready_tasks(run_id)
             run = db.get_run(run_id)
+            integration_started = None
+            if run and run.get("auto_integrate"):
+                integration_started = self.integrate_task(
+                    repo_path=str(run["repo_path"]),
+                    run_id=run_id,
+                    task_id=task_id,
+                    async_mode=True,
+                )
             return {
                 "run_id": run_id,
                 "task_id": task_id,
                 "status": TaskStatus.APPROVED.value,
                 "newly_ready_tasks": newly_ready,
+                "auto_integration": integration_started,
                 "run_status": run["status"] if run else RunStatus.ACTIVE.value,
             }
 
@@ -1532,8 +1610,9 @@ class Orchestrator:
 
         if wt_path and wt_path.exists():
             max_diff_chars = int(self.global_config.get("max_diff_chars", 24000))
+            base_ref = str(run.get("integration_branch") or run["base_branch"])
             facts, diff_text = collect_git_facts(
-                wt_path, run["base_branch"], task["scope"], max_diff_chars=max_diff_chars
+                wt_path, base_ref, task["scope"], max_diff_chars=max_diff_chars
             )
             git_facts_dict = facts.to_dict()
             scope_violations = facts.scope_violations
@@ -1644,6 +1723,293 @@ class Orchestrator:
             "scope_violations": scope_violations,
             "diff": diff_text,
             "reviews": db.get_reviews(run_id, task_id),
+            "integrations": db.list_integrations(run_id, task_id),
+        }
+
+    def integrate_task(
+        self,
+        repo_path: str,
+        run_id: str,
+        task_id: str,
+        test_commands: list[list[str] | str] | None = None,
+        auto_rework: bool | None = None,
+        async_mode: bool = True,
+    ) -> dict[str, Any]:
+        """Merge an APPROVED task branch into the run's integration branch and run integration tests."""
+        repo_root, rt_dir, db = self._get_db(repo_path)
+        run = db.get_run(run_id)
+        task = db.get_task(run_id, task_id)
+        if not run or not task:
+            raise ValueError(f"Run '{run_id}' or task '{task_id}' not found")
+        if task["status"] != TaskStatus.APPROVED.value:
+            return {
+                "started": False,
+                "reason": f"TASK_NOT_APPROVED_IN_STATUS_{task['status']}",
+                "status": task["status"],
+            }
+
+        task_branch = task.get("branch_name")
+        if not task_branch:
+            return {"started": False, "reason": "TASK_BRANCH_MISSING"}
+
+        job_key = (self._project_key(repo_root), run_id, task_id)
+        with self._jobs_lock:
+            existing = self._active_integrations.get(job_key)
+            if existing is not None and not existing.done_event.is_set():
+                return {"started": False, "reason": "INTEGRATION_ALREADY_RUNNING"}
+
+        integration_branch = ensure_integration_branch(
+            repo_root,
+            run["base_branch"],
+            str(run.get("integration_branch") or f"orch/{run_id}/integration"),
+        )
+        if not run.get("integration_branch"):
+            with db._connect() as conn:
+                conn.execute(
+                    "UPDATE runs SET integration_branch = ? WHERE run_id = ?",
+                    (integration_branch, run_id),
+                )
+
+        attempt = db.get_latest_attempt(run_id, task_id)
+        attempt_no = int(attempt["attempt_no"]) if attempt else 0
+        eff_auto_rework = (
+            bool(auto_rework) if auto_rework is not None else bool(run.get("auto_rework", 0))
+        )
+        eff_test_cmds = (
+            list(test_commands)
+            if test_commands is not None
+            else load_integration_test_commands(repo_root)
+        )
+        int_wt_path = rt_dir / "wt" / "_int"
+        log_dir = self.home / "runtime" / "logs" / run_id
+
+        db.update_task_fields(run_id, task_id, status=TaskStatus.INTEGRATING.value, last_error=None)
+        integration_id = db.record_integration_start(
+            run_id=run_id,
+            task_id=task_id,
+            attempt_no=attempt_no,
+            source_branch=str(task_branch),
+            target_branch=integration_branch,
+        )
+
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        outcome_holder: dict[str, Any] = {}
+
+        def _integration_runner() -> None:
+            try:
+                with self._integration_lock:
+                    wt_str = task.get("worktree_path")
+                    if wt_str and Path(wt_str).is_dir():
+                        snapshot_dirty_worktree(Path(wt_str), task_id)
+
+                    outcome = run_integration_merge(
+                        repo_root=repo_root,
+                        task_branch=str(task_branch),
+                        integration_branch=integration_branch,
+                        integration_wt_path=int_wt_path,
+                        test_commands=eff_test_cmds,
+                        log_dir=log_dir,
+                        task_id=task_id,
+                        attempt_no=attempt_no,
+                        wall_timeout_sec=int(self.global_config.get("wall_timeout_sec", 600)),
+                        idle_timeout_sec=int(self.global_config.get("idle_timeout_sec", 180)),
+                    )
+
+                db.record_integration_finish(
+                    integration_id=integration_id,
+                    status=outcome.status,
+                    pre_merge_sha=outcome.pre_merge_sha,
+                    merged_sha=outcome.merged_sha,
+                    conflict_files=outcome.conflict_files,
+                    test_results=outcome.test_results,
+                    error_message=outcome.error_message,
+                )
+                outcome_holder["integration"] = outcome.to_dict()
+
+                if outcome.status == "MERGED":
+                    if bool(self.global_config.get("auto_cleanup_merged", True)):
+                        wt_str = task.get("worktree_path")
+                        if wt_str:
+                            remove_worktree(
+                                repo_root, Path(wt_str), branch_name=str(task_branch), delete_branch=False
+                            )
+                        db.update_task_fields(
+                            run_id,
+                            task_id,
+                            status=TaskStatus.MERGED.value,
+                            worktree_path=None,
+                            last_error=None,
+                        )
+                    else:
+                        db.update_task_fields(
+                            run_id,
+                            task_id,
+                            status=TaskStatus.MERGED.value,
+                            last_error=None,
+                        )
+                    newly_ready = db.unlock_ready_tasks(run_id)
+                    cur_run = db.get_run(run_id)
+                    if (
+                        cur_run
+                        and cur_run.get("auto_integrate")
+                        and cur_run.get("auto_review")
+                        and newly_ready
+                    ):
+                        self.dispatch_ready(str(repo_root), run_id, async_mode=True)
+                else:
+                    # CONFLICT / TEST_FAILED / ERROR -> record feedback & rework or circuit-break
+                    if outcome.status == "CONFLICT":
+                        feedback = (
+                            f"Merge conflict against '{integration_branch}' in files: "
+                            f"{', '.join(outcome.conflict_files) or 'unknown'}. {outcome.error_message}"
+                        )
+                        notif_code = "MERGE_CONFLICT"
+                    elif outcome.status == "TEST_FAILED":
+                        failed_tests = [tr for tr in outcome.test_results if not tr.get("passed")]
+                        tails = "\n".join(
+                            f"- `{ft['command']}` (exit={ft['exit_code']}):\n{ft.get('output_tail', '')[-600:]}"
+                            for ft in failed_tests[:2]
+                        )
+                        feedback = f"Integration test failed after merging into '{integration_branch}' (rolled back).\n{tails}"
+                        notif_code = "INTEGRATION_TEST_FAILED"
+                    else:
+                        feedback = f"Integration error: {outcome.error_message}"
+                        notif_code = "INTEGRATION_ERROR"
+
+                    db.add_review(
+                        run_id=run_id,
+                        task_id=task_id,
+                        attempt_no=attempt_no,
+                        decision="request_changes",
+                        feedback=feedback,
+                        reviewer_adapter="integration",
+                        summary=outcome.error_message,
+                    )
+
+                    cur_task = db.get_task(run_id, task_id)
+                    cur_retries = int(cur_task["retry_count"]) if cur_task else int(task["retry_count"])
+                    max_ret = int(cur_task["max_retries"]) if cur_task else int(task["max_retries"])
+                    if cur_retries >= max_ret:
+                        db.update_task_fields(
+                            run_id,
+                            task_id,
+                            status=TaskStatus.NEEDS_HUMAN.value,
+                            last_error=feedback,
+                        )
+                        self._emit_needs_human_notification(
+                            db,
+                            run_id,
+                            task_id,
+                            notif_code,
+                            f"Task '{task_id}' failed integration ({outcome.status}) after {cur_retries}/{max_ret} retries: {outcome.error_message}",
+                        )
+                        db.unlock_ready_tasks(run_id)
+                    else:
+                        db.update_task_fields(
+                            run_id,
+                            task_id,
+                            status=TaskStatus.READY.value,
+                            retry_count=cur_retries + 1,
+                            last_error=feedback,
+                        )
+                        db.unlock_ready_tasks(run_id)
+                        if eff_auto_rework:
+                            self.dispatch_task(
+                                repo_path=str(repo_root),
+                                run_id=run_id,
+                                task_id=task_id,
+                                async_mode=True,
+                            )
+            except Exception as exc:  # noqa: BLE001
+                db.record_integration_finish(
+                    integration_id=integration_id,
+                    status="ERROR",
+                    pre_merge_sha="",
+                    merged_sha="",
+                    conflict_files=[],
+                    test_results=[],
+                    error_message=str(exc),
+                )
+                db.update_task_fields(
+                    run_id,
+                    task_id,
+                    status=TaskStatus.FAILED.value,
+                    last_error=f"Integration exception: {exc}",
+                )
+                db.unlock_ready_tasks(run_id)
+                outcome_holder["error"] = str(exc)
+            finally:
+                with self._jobs_lock:
+                    done_event.set()
+                    self._active_integrations.pop(job_key, None)
+                    self._state_cond.notify_all()
+
+        thread = threading.Thread(
+            target=_integration_runner,
+            name=f"orch-int-{run_id}-{task_id}",
+            daemon=True,
+        )
+        int_job = _ActiveJob(
+            run_id=run_id,
+            task_id=task_id,
+            thread=thread,
+            done_event=done_event,
+            cancel_event=cancel_event,
+        )
+        with self._jobs_lock:
+            self._active_integrations[job_key] = int_job
+        thread.start()
+
+        if not async_mode:
+            thread.join()
+            updated = db.get_task(run_id, task_id)
+            return {
+                "started": True,
+                "run_id": run_id,
+                "task_id": task_id,
+                "integration_branch": integration_branch,
+                "status": updated["status"] if updated else TaskStatus.FAILED.value,
+                **outcome_holder,
+            }
+
+        return {
+            "started": True,
+            "run_id": run_id,
+            "task_id": task_id,
+            "integration_branch": integration_branch,
+            "status": TaskStatus.INTEGRATING.value,
+        }
+
+    def get_delivery_report(self, repo_path: str, run_id: str) -> dict[str, Any]:
+        """Return final integration branch summary, per-task merge outcomes, and merge command."""
+        repo_root, _, db = self._get_db(repo_path)
+        run = db.get_run(run_id)
+        if not run:
+            raise ValueError(f"Run '{run_id}' not found")
+        tasks = db.list_tasks(run_id)
+        int_branch = str(run.get("integration_branch") or f"orch/{run_id}/integration")
+        summary = collect_delivery_summary(repo_root, run["base_branch"], int_branch)
+        all_merged = bool(tasks) and all(t["status"] == TaskStatus.MERGED.value for t in tasks)
+        integrations = db.list_integrations(run_id)
+        return {
+            "run_id": run_id,
+            "repo_path": str(repo_root),
+            "goal": run["goal"],
+            "run_status": run["status"],
+            "ready_for_merge": all_merged,
+            "delivery_summary": summary,
+            "tasks": [
+                {
+                    "id": t["task_id"],
+                    "title": t["title"],
+                    "status": t["status"],
+                    "branch_name": t.get("branch_name"),
+                    "retry_count": t["retry_count"],
+                }
+                for t in tasks
+            ],
+            "integrations": integrations,
         }
 
     def task_action(
@@ -1728,6 +2094,17 @@ class Orchestrator:
             if not result.get("started"):
                 ok = False
                 error = str(result.get("reason") or "REVIEW_FAILED_TO_START")
+        elif act == "integrate":
+            result = self.integrate_task(
+                repo_path=repo_path,
+                run_id=run_id,
+                task_id=task_id,
+                auto_rework=None,
+                async_mode=True,
+            )
+            if not result.get("started"):
+                ok = False
+                error = str(result.get("reason") or "INTEGRATION_FAILED_TO_START")
         else:
             raise ValueError(f"Unsupported task action: {action}")
 

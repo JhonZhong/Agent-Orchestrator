@@ -38,6 +38,44 @@ type TaskSummary = {
   scope_violations?: string[];
   latest_feedback?: string | null;
   is_reviewing?: boolean;
+  is_integrating?: boolean;
+  latest_integration?: IntegrationItem | null;
+};
+
+type IntegrationTestResult = {
+  command: string;
+  passed: boolean;
+  exit_code?: number | null;
+  duration_sec?: number | null;
+  termination_reason?: string | null;
+  output_tail?: string;
+};
+
+type IntegrationItem = {
+  integration_id: number;
+  run_id: string;
+  task_id: string;
+  attempt_no: number;
+  source_branch: string;
+  target_branch: string;
+  status: string;
+  pre_merge_sha?: string | null;
+  merged_sha?: string | null;
+  conflict_files?: string[];
+  test_results?: IntegrationTestResult[];
+  error_message?: string | null;
+  started_at?: number | null;
+  finished_at?: number | null;
+};
+
+type DeliverySummary = {
+  base_branch: string;
+  integration_branch: string;
+  head_sha: string;
+  commit_count: number;
+  changed_files: string[];
+  diff_stat: string;
+  merge_command: string;
 };
 
 type NotificationItem = {
@@ -92,14 +130,18 @@ type Snapshot = {
   repo_path: string;
   max_concurrency?: number;
   active_reviews?: string[];
+  active_integrations?: string[];
   notifications?: NotificationItem[];
+  delivery_summary?: DeliverySummary | null;
   run: {
     run_id: string;
     base_branch: string;
+    integration_branch?: string | null;
     goal: string;
     status: string;
     auto_review?: boolean;
     auto_rework?: boolean;
+    auto_integrate?: boolean;
     created_at?: number;
     updated_at?: number;
   } | null;
@@ -170,6 +212,7 @@ type TaskDebug = {
   scope_violations: string[];
   diff: string;
   reviews: ReviewItem[];
+  integrations?: IntegrationItem[];
 };
 
 const TASK_STATUS_LABEL: Record<string, string> = {
@@ -183,6 +226,19 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   BLOCKED: "已阻塞",
   FAILED: "失败",
   NEEDS_HUMAN: "需人工介入",
+};
+
+const STATUS_COLORS: Record<string, string> = {
+  APPROVED: "#10b981",
+  INTEGRATING: "#06b6d4",
+  MERGED: "#10b981",
+  REVIEW: "#a855f7",
+  RUNNING: "#f59e0b",
+  READY: "#3b82f6",
+  FAILED: "#ef4444",
+  NEEDS_HUMAN: "#ef4444",
+  PENDING: "#64748b",
+  BLOCKED: "#64748b",
 };
 
 const RUN_STATUS_LABEL: Record<string, string> = {
@@ -219,12 +275,38 @@ const SEVERITY_LABEL: Record<string, string> = {
   nit: "建议",
 };
 
+const ICONS: Record<string, string> = {
+  layers: `<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>`,
+  refresh: `<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>`,
+  play: `<polygon points="6 3 20 12 6 21 6 3"/>`,
+  cpu: `<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>`,
+  sparkles: `<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>`,
+  brain: `<path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54Z"/>`,
+  clock: `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`,
+  branch: `<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>`,
+  alert: `<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>`,
+  check: `<polyline points="20 6 9 17 4 12"/>`,
+  x: `<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>`,
+  list: `<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>`,
+  dag: `<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>`,
+  sliders: `<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>`,
+  terminal: `<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>`,
+  diff: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/><line x1="12" y1="12" x2="12" y2="18"/>`,
+  chevronRight: `<polyline points="9 18 15 12 9 6"/>`,
+};
+
+function icon(name: string, size = 13): string {
+  const body = ICONS[name] || ICONS.layers;
+  return `<span class="icon"><svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
+}
+
 const app = new App({ name: "智能体编排看板", version: "0.2.0" }, {});
 
 const state: {
   board: BoardState | null;
   selectedTaskId: string | null;
   inspectorOpen: boolean;
+  viewMode: "queue" | "dag";
   selectedAttemptNo: number | null;
   debug: TaskDebug | null;
   activeTab: "overview" | "logs" | "changes";
@@ -241,6 +323,7 @@ const state: {
   board: null,
   selectedTaskId: null,
   inspectorOpen: false,
+  viewMode: "queue",
   selectedAttemptNo: null,
   debug: null,
   activeTab: "overview",
@@ -294,7 +377,7 @@ function formatRelativeTime(ts?: number): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-function truncateText(text: string, maxLen = 20): string {
+function truncateText(text: string, maxLen = 18): string {
   const cleaned = text.trim().replace(/\s+/g, " ");
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen)}…`;
@@ -316,10 +399,10 @@ function fmtDuration(sec: number | null | undefined, startedAt?: number | null, 
     effective = Math.max(0, Date.now() / 1000 - startedAt);
   }
   if (effective == null || Number.isNaN(effective)) return "-";
-  if (effective < 60) return `${effective.toFixed(1)}秒`;
+  if (effective < 60) return `${effective.toFixed(1)}s`;
   const m = Math.floor(effective / 60);
   const s = Math.floor(effective % 60);
-  return `${m}分${s}秒`;
+  return `${m}m${s}s`;
 }
 
 function toFileUri(winOrPosixPath: string): string {
@@ -463,7 +546,15 @@ async function updateGlobalSettings(patch: {
 
 async function runAction(
   taskId: string,
-  action: "dispatch" | "retry" | "cancel" | "approve" | "request_changes" | "cleanup" | "run_review",
+  action:
+    | "dispatch"
+    | "retry"
+    | "cancel"
+    | "approve"
+    | "request_changes"
+    | "cleanup"
+    | "run_review"
+    | "integrate",
   opts: { feedback?: string; model?: string; reasoningEffort?: string; deleteBranch?: boolean } = {}
 ): Promise<void> {
   const repo = state.board?.selected_repo;
@@ -494,6 +585,7 @@ async function runAction(
       request_changes: "退回修改",
       cleanup: "清理工作区",
       run_review: "启动 AI 审查",
+      integrate: "合并集成",
     };
     if (payload && payload.ok === false) {
       state.toast = { text: `${actionNames[action] || action}未执行：${payload.error}`, isError: true };
@@ -598,6 +690,200 @@ function renderDiffHtml(diffText: string): string {
   return `<pre class="code-box">${lines.join("\n")}</pre>`;
 }
 
+function renderProgressRing(pct: number): string {
+  const r = 22;
+  const circ = 2 * Math.PI * r;
+  const offset = circ - (Math.max(0, Math.min(100, pct)) / 100) * circ;
+  return `
+    <div class="ring-wrap tabular">
+      <svg width="54" height="54" viewBox="0 0 54 54">
+        <defs>
+          <linearGradient id="orch-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#34d399" />
+            <stop offset="100%" stop-color="#4f7cff" />
+          </linearGradient>
+        </defs>
+        <circle cx="27" cy="27" r="${r}" fill="none" stroke="color-mix(in srgb, var(--text-muted) 18%, transparent)" stroke-width="4.5" />
+        <circle cx="27" cy="27" r="${r}" fill="none" stroke="url(#orch-ring-grad)" stroke-width="4.5" stroke-linecap="round"
+          stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"
+          transform="rotate(-90 27 27)" />
+      </svg>
+      <div class="ring-label">${pct}%</div>
+    </div>
+  `;
+}
+
+function renderStatusDistribution(tasks: TaskSummary[]): string {
+  if (tasks.length === 0) return "";
+  const buckets = [
+    { key: "done", label: "已通过", color: "#10b981", count: tasks.filter((t) => t.status === "APPROVED" || t.status === "MERGED").length },
+    { key: "review", label: "待审查", color: "#a855f7", count: tasks.filter((t) => t.status === "REVIEW").length },
+    { key: "running", label: "执行中", color: "#f59e0b", count: tasks.filter((t) => t.status === "RUNNING").length },
+    { key: "ready", label: "就绪", color: "#3b82f6", count: tasks.filter((t) => t.status === "READY").length },
+    { key: "issue", label: "异常/人工", color: "#ef4444", count: tasks.filter((t) => t.status === "FAILED" || t.status === "NEEDS_HUMAN").length },
+    { key: "wait", label: "等待/阻塞", color: "#64748b", count: tasks.filter((t) => t.status === "PENDING" || t.status === "BLOCKED").length },
+  ].filter((b) => b.count > 0);
+
+  const segs = buckets
+    .map((b) => `<div class="dist-seg" style="width:${((b.count / tasks.length) * 100).toFixed(1)}%;background:${b.color};" title="${b.label}: ${b.count}"></div>`)
+    .join("");
+  const legends = buckets
+    .map((b) => `<span class="legend-item tabular"><span class="legend-dot" style="background:${b.color};"></span>${b.label} ${b.count}</span>`)
+    .join("");
+
+  return `
+    <div class="dist-wrap">
+      <div class="dist-bar">${segs}</div>
+      <div class="dist-legend">${legends}</div>
+    </div>
+  `;
+}
+
+function renderDagChart(tasks: TaskSummary[]): string {
+  if (tasks.length === 0) return "";
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const layerMemo = new Map<string, number>();
+
+  const getLayer = (id: string, visiting = new Set<string>()): number => {
+    if (layerMemo.has(id)) return layerMemo.get(id)!;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const task = byId.get(id);
+    let maxDep = -1;
+    if (task) {
+      for (const dep of task.depends_on) {
+        if (byId.has(dep)) maxDep = Math.max(maxDep, getLayer(dep, visiting));
+      }
+    }
+    const lyr = maxDep + 1;
+    layerMemo.set(id, lyr);
+    return lyr;
+  };
+
+  const columns = new Map<number, TaskSummary[]>();
+  let maxLayer = 0;
+  for (const t of tasks) {
+    const lyr = getLayer(t.id);
+    maxLayer = Math.max(maxLayer, lyr);
+    if (!columns.has(lyr)) columns.set(lyr, []);
+    columns.get(lyr)!.push(t);
+  }
+
+  let maxRows = 1;
+  for (const arr of columns.values()) maxRows = Math.max(maxRows, arr.length);
+
+  const nodeW = 176;
+  const nodeH = 58;
+  const gapX = 48;
+  const gapY = 16;
+  const padX = 14;
+  const padY = 14;
+
+  const svgW = padX * 2 + (maxLayer + 1) * nodeW + maxLayer * gapX;
+  const svgH = padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
+
+  const pos = new Map<string, { x: number; y: number }>();
+  for (let lyr = 0; lyr <= maxLayer; lyr++) {
+    const colTasks = columns.get(lyr) || [];
+    const colH = colTasks.length * nodeH + Math.max(0, colTasks.length - 1) * gapY;
+    const startY = (svgH - colH) / 2;
+    colTasks.forEach((t, idx) => {
+      pos.set(t.id, {
+        x: padX + lyr * (nodeW + gapX),
+        y: startY + idx * (nodeH + gapY),
+      });
+    });
+  }
+
+  const edgesSvg: string[] = [];
+  for (const t of tasks) {
+    const dst = pos.get(t.id);
+    if (!dst) continue;
+    for (const dep of t.depends_on) {
+      const src = pos.get(dep);
+      if (!src) continue;
+      const x1 = src.x + nodeW;
+      const y1 = src.y + nodeH / 2;
+      const x2 = dst.x - 4;
+      const y2 = dst.y + nodeH / 2;
+      const cx = (x1 + x2) / 2;
+      const cls = t.status === "RUNNING" ? "dag-edge-active" : "dag-edge";
+      const marker = t.status === "RUNNING" ? "url(#dag-arrow-active)" : "url(#dag-arrow)";
+      edgesSvg.push(`<path class="${cls}" d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" marker-end="${marker}" />`);
+    }
+  }
+
+  const nodesSvg = tasks
+    .map((t) => {
+      const p = pos.get(t.id)!;
+      const color = STATUS_COLORS[t.status] || "#64748b";
+      const isSel = state.inspectorOpen && state.selectedTaskId === t.id;
+      const title = truncateText(t.title, 14);
+      const sub = truncateText(`${t.resolved_model || t.model || t.adapter} · ${statusLabel(t.status)}`, 20);
+      return `
+        <g class="dag-node ${isSel ? "selected" : ""}" data-dag-task="${esc(t.id)}" transform="translate(${p.x}, ${p.y})">
+          <rect class="node-bg" width="${nodeW}" height="${nodeH}" rx="9" />
+          <rect x="0" y="0" width="4" height="${nodeH}" rx="2" fill="${color}" />
+          <circle cx="16" cy="20" r="3.5" fill="${color}" />
+          <text x="25" y="24" fill="var(--text)" font-size="12" font-weight="600">${esc(title)}</text>
+          <text x="14" y="43" fill="var(--text-muted)" font-size="10.5">${esc(sub)}</text>
+        </g>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="panel dag-panel">
+      <svg class="dag-svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+        <defs>
+          <marker id="dag-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="color-mix(in srgb, var(--text-muted) 55%, transparent)" />
+          </marker>
+          <marker id="dag-arrow-active" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+          </marker>
+        </defs>
+        ${edgesSvg.join("")}
+        ${nodesSvg}
+      </svg>
+    </div>
+  `;
+}
+
+function renderTokenChart(usage: { input_tokens?: number; cached_input_tokens?: number; output_tokens?: number } | null | undefined): string {
+  if (!usage) return `<div class="muted">暂无 Token 统计。</div>`;
+  const totalIn = usage.input_tokens ?? 0;
+  const cached = Math.min(totalIn, usage.cached_input_tokens ?? 0);
+  const freshIn = Math.max(0, totalIn - cached);
+  const out = usage.output_tokens ?? 0;
+  const total = freshIn + cached + out;
+  if (total === 0) return `<div class="muted">暂无 Token 统计。</div>`;
+
+  const pFresh = ((freshIn / total) * 100).toFixed(1);
+  const pCached = ((cached / total) * 100).toFixed(1);
+  const pOut = ((out / total) * 100).toFixed(1);
+  const hitRate = totalIn > 0 ? Math.round((cached / totalIn) * 100) : 0;
+
+  return `
+    <div class="token-card tabular">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
+        <span>Token 消耗分布（共 ${total.toLocaleString()}）</span>
+        <span class="tag ok">缓存命中 ${hitRate}%</span>
+      </div>
+      <div class="token-bar">
+        <div style="width:${pFresh}%;background:#3b82f6;" title="新输入: ${freshIn}"></div>
+        <div style="width:${pCached}%;background:#10b981;" title="缓存命中: ${cached}"></div>
+        <div style="width:${pOut}%;background:#a855f7;" title="输出: ${out}"></div>
+      </div>
+      <div class="dist-legend">
+        <span class="legend-item"><span class="legend-dot" style="background:#3b82f6;"></span>新输入 ${freshIn}</span>
+        <span class="legend-item"><span class="legend-dot" style="background:#10b981;"></span>缓存 ${cached}</span>
+        <span class="legend-item"><span class="legend-dot" style="background:#a855f7;"></span>输出 ${out}</span>
+      </div>
+    </div>
+  `;
+}
+
 function renderQuickSettingsBar(): string {
   const settings = state.board?.settings;
   const adapters = settings?.available_adapters || state.board?.available_adapters || ["codex"];
@@ -642,11 +928,11 @@ function renderQuickSettingsBar(): string {
   return `
     <div class="quick-settings">
       <div class="field-group">
-        <span class="field-label">执行器</span>
+        <span class="field-label">${icon("cpu", 12)} 执行器</span>
         <select id="setting-adapter" ${state.inFlight ? "disabled" : ""}>${adapterOpts}</select>
       </div>
       <div class="field-group">
-        <span class="field-label">模型</span>
+        <span class="field-label">${icon("sparkles", 12)} 模型</span>
         <select id="setting-model" ${state.inFlight ? "disabled" : ""}>${modelOpts}</select>
         ${
           state.customModelMode
@@ -658,7 +944,7 @@ function renderQuickSettingsBar(): string {
         }
       </div>
       <div class="field-group">
-        <span class="field-label">思考强度</span>
+        <span class="field-label">${icon("brain", 12)} 思考强度</span>
         <div class="seg-group">${effortBtns}</div>
       </div>
     </div>
@@ -672,44 +958,53 @@ function renderTaskCard(t: TaskSummary): string {
   const effortLabel = formatEffort(t.resolved_reasoning_effort || t.reasoning_effort);
   const vioTag =
     t.scope_violations && t.scope_violations.length > 0
-      ? `<span class="tag warn">越界 ${t.scope_violations.length} 项</span>`
+      ? `<span class="tag warn">${icon("alert", 11)} 越界 ${t.scope_violations.length} 项</span>`
       : "";
   const errTag = t.last_error ? `<span class="tag warn" title="${esc(t.last_error)}">有异常/反馈</span>` : "";
 
   let quickBtns = "";
   if (t.status === "READY") {
-    quickBtns += `<button class="primary" data-action="dispatch" data-task="${esc(t.id)}">执行</button>`;
+    quickBtns += `<button class="primary" data-action="dispatch" data-task="${esc(t.id)}">${icon("play", 11)} 执行</button>`;
   } else if (t.status === "FAILED") {
-    quickBtns += `<button class="primary" data-action="retry" data-task="${esc(t.id)}">重试</button>`;
+    quickBtns += `<button class="primary" data-action="retry" data-task="${esc(t.id)}">${icon("refresh", 11)} 重试</button>`;
   } else if (t.status === "RUNNING") {
-    quickBtns += `<button class="danger" data-action="cancel" data-task="${esc(t.id)}">取消</button>`;
+    quickBtns += `<button class="danger" data-action="cancel" data-task="${esc(t.id)}">${icon("x", 11)} 取消</button>`;
   } else if (t.status === "REVIEW") {
     if (!t.is_reviewing) {
-      quickBtns += `<button class="primary" data-action="run_review" data-task="${esc(t.id)}">AI 审查</button>`;
+      quickBtns += `<button class="primary" data-action="run_review" data-task="${esc(t.id)}">${icon("sparkles", 11)} AI 审查</button>`;
     }
-    quickBtns += `<button class="success" data-action="approve" data-task="${esc(t.id)}">通过</button>`;
+    quickBtns += `<button class="success" data-action="approve" data-task="${esc(t.id)}">${icon("check", 11)} 通过</button>`;
+  } else if (t.status === "APPROVED" && !t.is_integrating) {
+    quickBtns += `<button class="primary" data-action="integrate" data-task="${esc(t.id)}">${icon("branch", 11)} 合并集成</button>`;
   }
 
   return `
-    <div class="task-card ${isSel ? "selected" : ""}" data-select-task="${esc(t.id)}">
+    <div class="task-card st-${esc(t.status)} ${isSel ? "selected" : ""}" data-select-task="${esc(t.id)}">
       <div class="task-head">
         <div class="task-title">${esc(t.title)}</div>
-        <div style="display:flex;gap:4px;align-items:center;">
-          ${t.is_reviewing ? `<span class="badge status-RUNNING">AI 审查中</span>` : ""}
-          <span class="badge status-${esc(t.status)}">${esc(statusLabel(t.status))}</span>
+        <div style="display:flex;gap:5px;align-items:center;">
+          ${t.is_reviewing ? `<span class="badge status-RUNNING"><span class="status-dot pulse"></span>AI 审查中</span>` : ""}
+          <span class="badge status-${esc(t.status)}">
+            ${
+              t.status === "RUNNING" || t.status === "INTEGRATING"
+                ? `<span class="status-dot pulse"></span>`
+                : `<span class="status-dot"></span>`
+            }
+            ${esc(statusLabel(t.status))}
+          </span>
         </div>
       </div>
-      <div class="tag-row">
-        <span class="tag">${esc(t.adapter)}</span>
-        <span class="tag">${esc(modelLabel)}</span>
-        <span class="tag">思考: ${esc(effortLabel)}</span>
-        <span class="tag">耗时 ${esc(dur)}</span>
+      <div class="meta-strip tabular">
+        <span class="meta-chip">${icon("cpu", 11)} ${esc(t.adapter)}</span>
+        <span class="meta-chip">${icon("sparkles", 11)} ${esc(modelLabel)}</span>
+        <span class="meta-chip">${icon("brain", 11)} ${esc(effortLabel)}</span>
+        <span class="meta-chip">${icon("clock", 11)} ${esc(dur)}</span>
         ${vioTag}
         ${errTag}
       </div>
       <div class="card-footer">
         <div class="card-actions">${quickBtns}</div>
-        <button class="ghost" data-open-detail="${esc(t.id)}">${isSel ? "已展开" : "详情"}</button>
+        <button class="ghost" data-open-detail="${esc(t.id)}">${isSel ? "已展开" : "详情"} ${icon("chevronRight", 12)}</button>
       </div>
     </div>
   `;
@@ -739,11 +1034,12 @@ function renderInspector(): string {
     const canDispatch = t.status === "READY" || t.status === "FAILED";
     const canCancel = t.status === "RUNNING";
     const canReview = t.status === "REVIEW";
-    const canCleanup = Boolean(t.worktree_path) && t.status !== "RUNNING";
+    const canIntegrate = t.status === "APPROVED";
+    const canCleanup = Boolean(t.worktree_path) && t.status !== "RUNNING" && t.status !== "INTEGRATING";
 
     const reviewsHtml =
       dbg.reviews.length > 0
-        ? dbg.reviews
+        ? `<div class="rail-timeline">${dbg.reviews
             .map((rv) => {
               const who = rv.reviewer_adapter
                 ? `${rv.reviewer_adapter}${rv.reviewer_model ? ` · ${rv.reviewer_model}` : ""}`
@@ -761,7 +1057,7 @@ function renderInspector(): string {
                       )
                       .join("")
                   : "";
-              return `<div class="issue-row">
+              return `<div class="rail-item">
                 <div><span class="timeline-type">第 ${rv.attempt_no} 次 · ${esc(
                 REVIEW_DECISION_LABEL[rv.decision] || rv.decision
               )}</span> <span class="muted">(${esc(who)})</span></div>
@@ -769,8 +1065,49 @@ function renderInspector(): string {
                 ${issuesHtml}
               </div>`;
             })
-            .join("")
+            .join("")}</div>`
         : `<div class="muted">暂无审查记录。</div>`;
+
+    const integrationsList = dbg.integrations || [];
+    const integrationStatusLabel: Record<string, string> = {
+      INTEGRATING: "合并测试中",
+      MERGED: "已合并",
+      CONFLICT: "合并冲突已中止",
+      TEST_FAILED: "集成测试失败已回滚",
+      ERROR: "集成异常",
+    };
+    const integrationsHtml =
+      integrationsList.length > 0
+        ? `<div class="rail-timeline">${integrationsList
+            .map((ig) => {
+              const testsHtml =
+                ig.test_results && ig.test_results.length > 0
+                  ? ig.test_results
+                      .map(
+                        (tr) =>
+                          `<div class="issue-row"><span class="tag ${tr.passed ? "" : "warn"}">${
+                            tr.passed ? "通过" : `失败(${tr.exit_code ?? "-"})`
+                          }</span><span class="mono">${esc(tr.command)}</span></div>`
+                      )
+                      .join("")
+                  : "";
+              const conflictHtml =
+                ig.conflict_files && ig.conflict_files.length > 0
+                  ? `<div class="muted mono">冲突文件: ${ig.conflict_files.map(esc).join("，")}</div>`
+                  : "";
+              return `<div class="rail-item">
+                <div><span class="timeline-type">第 ${ig.attempt_no} 次 · ${esc(
+                integrationStatusLabel[ig.status] || ig.status
+              )}</span> <span class="muted mono">${esc(ig.source_branch)} → ${esc(ig.target_branch)}${
+                ig.merged_sha ? ` (${esc(ig.merged_sha.slice(0, 8))})` : ""
+              }</span></div>
+                ${ig.error_message ? `<div>${esc(ig.error_message)}</div>` : ""}
+                ${conflictHtml}
+                ${testsHtml}
+              </div>`;
+            })
+            .join("")}</div>`
+        : `<div class="muted">暂无集成合并记录。</div>`;
 
     tabBody = `
       <div class="kv-grid">
@@ -812,21 +1149,24 @@ function renderInspector(): string {
         <div class="card-actions">
           <button class="primary" data-action="${t.status === "FAILED" ? "retry" : "dispatch"}" data-task="${esc(
       t.id
-    )}" ${canDispatch && !state.inFlight ? "" : "disabled"}>${
+    )}" ${canDispatch && !state.inFlight ? "" : "disabled"}>${icon("play", 11)} ${
       t.status === "FAILED" ? "重新执行" : "派发执行"
     }</button>
           <button class="danger" data-action="cancel" data-task="${esc(t.id)}" ${
       canCancel && !state.inFlight ? "" : "disabled"
-    }>终止任务</button>
+    }>${icon("x", 11)} 终止任务</button>
           <button class="primary" data-action="run_review" data-task="${esc(t.id)}" ${
       canReview && !state.inFlight ? "" : "disabled"
-    }>AI 审查</button>
+    }>${icon("sparkles", 11)} AI 审查</button>
           <button class="success" data-action="approve" data-task="${esc(t.id)}" ${
       canReview && !state.inFlight ? "" : "disabled"
-    }>审批通过</button>
+    }>${icon("check", 11)} 审批通过</button>
           <button class="warn" data-action="request_changes" data-task="${esc(t.id)}" ${
       canReview && !state.inFlight ? "" : "disabled"
     }>退回修改 (${t.retry_count}/${t.max_retries})</button>
+          <button class="primary" data-action="integrate" data-task="${esc(t.id)}" ${
+      canIntegrate && !state.inFlight ? "" : "disabled"
+    }>${icon("branch", 11)} 合并集成</button>
           <button data-action="cleanup" data-task="${esc(t.id)}" ${
       canCleanup && !state.inFlight ? "" : "disabled"
     }>清理工作区</button>
@@ -834,21 +1174,20 @@ function renderInspector(): string {
       </div>
       <div>
         <div class="muted" style="margin-bottom:4px;">审查历史</div>
-        <div class="timeline">${reviewsHtml}</div>
+        ${reviewsHtml}
+      </div>
+      <div>
+        <div class="muted" style="margin-bottom:4px;">集成与测试记录</div>
+        ${integrationsHtml}
       </div>
     `;
   } else if (state.activeTab === "logs") {
-    const usage = att?.token_usage
-      ? `输入 ${att.token_usage.input_tokens ?? 0}（缓存 ${att.token_usage.cached_input_tokens ?? 0}）/ 输出 ${
-          att.token_usage.output_tokens ?? 0
-        }`
-      : "-";
     const timelineHtml =
       att?.events_summary && att.events_summary.length > 0
-        ? `<div class="timeline">${att.events_summary
+        ? `<div class="rail-timeline">${att.events_summary
             .map(
               (ev) =>
-                `<div class="timeline-item"><span class="timeline-type">${esc(ev.type)}</span><span>${esc(
+                `<div class="rail-item"><span class="timeline-type">${esc(ev.type)}</span><span>${esc(
                   ev.summary
                 )}</span></div>`
             )
@@ -856,15 +1195,15 @@ function renderInspector(): string {
         : `<div class="muted">暂无结构化执行事件。</div>`;
 
     tabBody = `
-      <div class="kv-grid">
+      <div class="kv-grid tabular">
         <div class="kv-k">状态 / 退出码</div><div class="mono">${esc(statusLabel(t.status))} (exit=${esc(
       att?.exit_code ?? "-"
     )}, 原因=${esc(att?.termination_reason || (t.status === "RUNNING" ? "运行中" : "-"))})</div>
-        <div class="kv-k">耗时</div><div class="mono">${esc(
+        <div class="kv-k">执行耗时</div><div class="mono">${esc(
       fmtDuration(att?.duration_sec, t.started_at, t.status)
     )}</div>
-        <div class="kv-k">Token 用量</div><div class="mono">${esc(usage)}</div>
       </div>
+      ${renderTokenChart(att?.token_usage)}
       <div>
         <div class="muted" style="margin-bottom:4px;">执行步骤时间线</div>
         ${timelineHtml}
@@ -873,7 +1212,7 @@ function renderInspector(): string {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
           <span class="muted">日志尾部（最近 120 行）</span>
           <div style="display:flex;gap:6px;">
-            <button data-refresh-debug="${esc(t.id)}">刷新日志</button>
+            <button data-refresh-debug="${esc(t.id)}">${icon("refresh", 11)} 刷新日志</button>
             ${att?.log_path ? `<button data-open-file="${esc(att.log_path)}">打开日志文件</button>` : ""}
           </div>
         </div>
@@ -884,7 +1223,7 @@ function renderInspector(): string {
     const cmdText = att?.command_argv?.length ? att.command_argv.join(" ") : "(尚未启动)";
     const wr = dbg.worker_result;
     tabBody = `
-      <div class="kv-grid">
+      <div class="kv-grid tabular">
         <div class="kv-k">契约状态</div><div class="mono">${esc(
       dbg.contract_status ? CONTRACT_LABEL[dbg.contract_status] || dbg.contract_status : "-"
     )}</div>
@@ -931,19 +1270,19 @@ function renderInspector(): string {
       <div class="inspector-head">
         <div>
           <div class="task-title">${esc(t.title)}</div>
-          <div class="muted">${esc(statusLabel(t.status))} · 重试 ${t.retry_count}/${t.max_retries} · <span class="mono">${esc(
+          <div class="muted tabular">${esc(statusLabel(t.status))} · 重试 ${t.retry_count}/${t.max_retries} · <span class="mono">${esc(
     t.id
   )}</span></div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
           ${dbg.attempts.length > 0 ? `<select id="attempt-select">${attemptsOpts}</select>` : ""}
-          <button id="close-inspector-btn" class="ghost">✕ 收起</button>
+          <button id="close-inspector-btn" class="ghost">${icon("x", 12)} 收起</button>
         </div>
       </div>
       <div class="tabs">
-        <button class="tab-btn ${state.activeTab === "overview" ? "active" : ""}" data-tab="overview">概览与操作</button>
-        <button class="tab-btn ${state.activeTab === "logs" ? "active" : ""}" data-tab="logs">运行日志</button>
-        <button class="tab-btn ${state.activeTab === "changes" ? "active" : ""}" data-tab="changes">变更与提示词</button>
+        <button class="tab-btn ${state.activeTab === "overview" ? "active" : ""}" data-tab="overview">${icon("sliders", 12)} 概览与操作</button>
+        <button class="tab-btn ${state.activeTab === "logs" ? "active" : ""}" data-tab="logs">${icon("terminal", 12)} 运行日志</button>
+        <button class="tab-btn ${state.activeTab === "changes" ? "active" : ""}" data-tab="changes">${icon("diff", 12)} 变更与提示词</button>
       </div>
       ${tabBody}
     </div>
@@ -978,13 +1317,17 @@ function render(): void {
   const maxConc = snap?.max_concurrency ?? board?.settings?.max_concurrency ?? 2;
   const runningCnt = counts["RUNNING"] || 0;
   const readyCnt = counts["READY"] || 0;
+  const slotDots = Array.from({ length: maxConc }, (_, i) =>
+    `<span class="slot-dot ${i < runningCnt ? "busy" : ""}"></span>`
+  ).join("");
+
   const notifs = snap?.notifications || board?.notifications || [];
   const notifBanner =
     notifs.length > 0
       ? `<div class="alert-banner">${notifs
           .map(
             (n) => `<div class="alert-item">
-              <div><strong>⚠ 需人工介入</strong> · ${esc(n.message)}</div>
+              <div style="display:flex;align-items:center;gap:6px;">${icon("alert", 14)} <strong>需人工介入</strong> · ${esc(n.message)}</div>
               <div style="display:flex;gap:6px;">
                 ${n.task_id ? `<button data-jump-task="${esc(n.task_id)}">查看任务</button>` : ""}
                 <button data-ack-notif="${n.notification_id}">已知晓</button>
@@ -992,6 +1335,40 @@ function render(): void {
             </div>`
           )
           .join("")}</div>`
+      : "";
+
+  const ds = snap?.delivery_summary;
+  const deliveryBanner =
+    snap?.run?.status === "COMPLETED" && ds && ds.commit_count > 0
+      ? `<div class="delivery-banner">
+          <div class="delivery-head">
+            <div class="delivery-title">${icon("check", 14)} 最终交付就绪 · 集成分支 <span class="mono">${esc(
+          ds.integration_branch
+        )}</span></div>
+            <div class="meta-strip tabular">
+              <span class="meta-chip">基于 ${esc(ds.base_branch)}</span>
+              <span class="meta-chip">${ds.commit_count} 个提交</span>
+              <span class="meta-chip">${ds.changed_files.length} 个变更文件</span>
+              ${ds.head_sha ? `<span class="meta-chip mono">${esc(ds.head_sha.slice(0, 8))}</span>` : ""}
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <span class="muted">合入主分支命令：</span>
+            <code class="delivery-cmd">${esc(ds.merge_command)}</code>
+          </div>
+          ${
+            ds.diff_stat || ds.changed_files.length > 0
+              ? `<details class="fold">
+                  <summary>查看最终交付文件清单 (${ds.changed_files.length})</summary>
+                  ${
+                    ds.diff_stat
+                      ? `<pre class="code-box" style="margin-top:6px;">${esc(ds.diff_stat)}</pre>`
+                      : ""
+                  }
+                </details>`
+              : ""
+          }
+        </div>`
       : "";
 
   const activeRunEntry = runs.find((r) => r.run_id === snap?.run?.run_id);
@@ -1002,8 +1379,9 @@ function render(): void {
       <div class="panel topbar">
         <div class="topbar-row">
           <div class="brand">
-            <span>⚙ 智能体编排看板</span>
-            ${state.inFlight ? `<span class="muted">(同步中…)</span>` : ""}
+            <span class="brand-mark">${icon("layers", 14)}</span>
+            <span>智能体编排看板</span>
+            ${state.inFlight ? `<span class="sync-pill">同步中…</span>` : ""}
           </div>
           <div class="controls">
             ${
@@ -1015,7 +1393,7 @@ function render(): void {
               <input id="auto-refresh-chk" type="checkbox" ${state.autoRefresh ? "checked" : ""} />
               自动刷新
             </label>
-            <button id="refresh-btn" ${state.inFlight ? "disabled" : ""}>刷新</button>
+            <button id="refresh-btn" class="icon-btn" title="刷新状态" ${state.inFlight ? "disabled" : ""}>${icon("refresh", 13)} 刷新</button>
           </div>
         </div>
         ${renderQuickSettingsBar()}
@@ -1023,7 +1401,10 @@ function render(): void {
 
       ${
         state.toast
-          ? `<div class="toast ${state.toast.isError ? "error" : ""}">${esc(state.toast.text)}</div>`
+          ? `<div class="toast ${state.toast.isError ? "error" : ""}">${icon(
+              state.toast.isError ? "alert" : "check",
+              13
+            )} <span>${esc(state.toast.text)}</span></div>`
           : ""
       }
       ${notifBanner}
@@ -1031,35 +1412,50 @@ function render(): void {
       ${
         snap?.run
           ? `
-            <div class="panel run-banner">
-              <div class="run-meta">
-                <div>
-                  <div class="run-goal">${activeProjName ? `【${esc(activeProjName)}】` : ""}${esc(
-              snap.run.goal
-            )}</div>
-                  <div class="muted">分支 ${esc(snap.run.base_branch)} · 已完成 ${doneCount}/${
-              tasks.length
-            } (${pct}%) · 并发 ${runningCnt}/${maxConc}</div>
+            <div class="panel hero-banner">
+              <div class="hero-top">
+                <div class="hero-left">
+                  ${renderProgressRing(pct)}
+                  <div class="hero-info">
+                    <div class="hero-title-row">
+                      ${activeProjName ? `<span class="proj-pill">${esc(activeProjName)}</span>` : ""}
+                      <span class="run-goal">${esc(snap.run.goal)}</span>
+                      <span class="badge status-${esc(snap.run.status)}">${esc(runStatusLabel(snap.run.status))}</span>
+                    </div>
+                    <div class="hero-meta-row tabular">
+                      <span class="meta-chip">${icon("branch", 12)} ${esc(snap.run.base_branch)}</span>
+                      <span class="meta-chip">已完成 ${doneCount}/${tasks.length}</span>
+                      <span class="meta-chip">并发槽位 <span class="slot-dots">${slotDots}</span> ${runningCnt}/${maxConc}</span>
+                    </div>
+                  </div>
                 </div>
-                <div style="display:flex;gap:6px;align-items:center;">
+                <div class="hero-actions">
+                  <div class="seg-group">
+                    <button class="seg-btn ${state.viewMode === "queue" ? "active" : ""}" data-view-mode="queue">${icon("list", 12)} 队列视图</button>
+                    <button class="seg-btn ${state.viewMode === "dag" ? "active" : ""}" data-view-mode="dag">${icon("dag", 12)} 依赖图</button>
+                  </div>
                   <button id="dispatch-ready-btn" class="primary" ${
                     readyCnt > 0 && !state.inFlight ? "" : "disabled"
-                  }>并行执行 (${readyCnt})</button>
-                  <span class="badge status-${esc(snap.run.status)}">${esc(
-              runStatusLabel(snap.run.status)
-            )}</span>
+                  }>${icon("play", 12)} 并行执行 (${readyCnt})</button>
                 </div>
               </div>
-              <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+              ${renderStatusDistribution(tasks)}
             </div>
+            ${deliveryBanner}
             <div class="workspace ${state.inspectorOpen ? "has-inspector" : ""}">
-              <div class="queue-col">
-                ${tasks.map(renderTaskCard).join("")}
-              </div>
+              ${
+                state.viewMode === "dag"
+                  ? renderDagChart(tasks)
+                  : `<div class="queue-col">${tasks.map(renderTaskCard).join("")}</div>`
+              }
               ${renderInspector()}
             </div>
           `
-          : `<div class="empty-state">暂无运行中的任务队列。在对话中提出开发需求后，可在此实时查看队列状态与切换模型/思考强度。</div>`
+          : `<div class="panel empty-state">
+              ${icon("layers", 26)}
+              <div>暂无运行中的任务队列</div>
+              <div class="muted">在对话中提出开发需求后，可在此实时查看队列、依赖图并切换模型与思考强度。</div>
+            </div>`
       }
     </div>
   `;
@@ -1115,6 +1511,16 @@ function bindEvents(root: HTMLElement): void {
     btn.addEventListener("click", () => {
       const eff = btn.dataset.setEffort ?? "";
       void updateGlobalSettings({ default_reasoning_effort: eff });
+    });
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.viewMode as "queue" | "dag";
+      if (mode) {
+        state.viewMode = mode;
+        render();
+      }
     });
   });
 
@@ -1227,9 +1633,9 @@ function bindEvents(root: HTMLElement): void {
     });
   });
 
-  root.querySelectorAll<HTMLElement>("[data-select-task]").forEach((card) => {
-    card.addEventListener("click", () => {
-      const tid = card.dataset.selectTask;
+  root.querySelectorAll<HTMLElement>("[data-select-task], [data-dag-task]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.selectTask || el.dataset.dagTask;
       if (!tid) return;
       state.selectedTaskId = tid;
       state.inspectorOpen = true;
@@ -1276,7 +1682,11 @@ async function init(): Promise<void> {
   let tick = 0;
   setInterval(() => {
     const hasRunning = (state.board?.snapshot?.tasks || []).some(
-      (t) => t.status === "RUNNING" || t.is_reviewing
+      (t) =>
+        t.status === "RUNNING" ||
+        t.is_reviewing ||
+        t.status === "INTEGRATING" ||
+        t.is_integrating
     );
     if (!hasRunning) return;
     tick += 1;

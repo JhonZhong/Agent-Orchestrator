@@ -18,10 +18,12 @@ CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     repo_path TEXT NOT NULL,
     base_branch TEXT NOT NULL,
+    integration_branch TEXT,
     goal TEXT NOT NULL,
     status TEXT NOT NULL,
     auto_review INTEGER NOT NULL DEFAULT 0,
     auto_rework INTEGER NOT NULL DEFAULT 0,
+    auto_integrate INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -114,6 +116,24 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at REAL NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS integrations (
+    integration_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    source_branch TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    pre_merge_sha TEXT,
+    merged_sha TEXT,
+    status TEXT NOT NULL,
+    conflict_files_json TEXT,
+    test_results_json TEXT,
+    error_message TEXT,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, task_id) ON DELETE CASCADE
+);
 """
 
 
@@ -153,8 +173,10 @@ def validate_dag(tasks: list[dict[str, Any]]) -> list[str]:
 
 
 _RUN_MIGRATION_COLUMNS: dict[str, str] = {
+    "integration_branch": "TEXT",
     "auto_review": "INTEGER NOT NULL DEFAULT 0",
     "auto_rework": "INTEGER NOT NULL DEFAULT 0",
+    "auto_integrate": "INTEGER NOT NULL DEFAULT 0",
 }
 
 _TASK_MIGRATION_COLUMNS: dict[str, str] = {
@@ -238,6 +260,8 @@ class ProjectDB:
         default_max_retries: int,
         auto_review: bool = False,
         auto_rework: bool = False,
+        integration_branch: str | None = None,
+        auto_integrate: bool = False,
     ) -> None:
         validate_dag(tasks)
         now = time.time()
@@ -245,18 +269,20 @@ class ProjectDB:
             conn.execute(
                 """
                 INSERT INTO runs (
-                    run_id, repo_path, base_branch, goal, status,
-                    auto_review, auto_rework, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    run_id, repo_path, base_branch, integration_branch, goal, status,
+                    auto_review, auto_rework, auto_integrate, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     repo_path,
                     base_branch,
+                    integration_branch,
                     goal,
                     RunStatus.ACTIVE.value,
                     1 if auto_review else 0,
                     1 if auto_rework else 0,
+                    1 if auto_integrate else 0,
                     now,
                     now,
                 ),
@@ -628,10 +654,106 @@ class ProjectDB:
             )
             return cur.rowcount > 0
 
+    def record_integration_start(
+        self,
+        run_id: str,
+        task_id: str,
+        attempt_no: int,
+        source_branch: str,
+        target_branch: str,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO integrations (
+                    run_id, task_id, attempt_no, source_branch, target_branch,
+                    status, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'INTEGRATING', ?)
+                """,
+                (run_id, task_id, int(attempt_no), source_branch, target_branch, time.time()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def record_integration_finish(
+        self,
+        integration_id: int,
+        status: str,
+        pre_merge_sha: str,
+        merged_sha: str,
+        conflict_files: list[str],
+        test_results: list[dict[str, Any]],
+        error_message: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE integrations
+                SET status = ?, pre_merge_sha = ?, merged_sha = ?,
+                    conflict_files_json = ?, test_results_json = ?,
+                    error_message = ?, finished_at = ?
+                WHERE integration_id = ?
+                """,
+                (
+                    status,
+                    pre_merge_sha,
+                    merged_sha,
+                    json.dumps(conflict_files, ensure_ascii=False),
+                    json.dumps(test_results, ensure_ascii=False),
+                    error_message,
+                    time.time(),
+                    int(integration_id),
+                ),
+            )
+
+    def _integration_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["conflict_files"] = (
+            json.loads(d.pop("conflict_files_json")) if d.get("conflict_files_json") else []
+        )
+        d.pop("conflict_files_json", None)
+        d["test_results"] = (
+            json.loads(d.pop("test_results_json")) if d.get("test_results_json") else []
+        )
+        d.pop("test_results_json", None)
+        return d
+
+    def list_integrations(self, run_id: str, task_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if task_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM integrations WHERE run_id = ? AND task_id = ? ORDER BY integration_id DESC",
+                    (run_id, task_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM integrations WHERE run_id = ? ORDER BY integration_id DESC",
+                    (run_id,),
+                ).fetchall()
+        return [self._integration_row_to_dict(r) for r in rows]
+
+    def get_latest_integration(self, run_id: str, task_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM integrations
+                WHERE run_id = ? AND task_id = ?
+                ORDER BY integration_id DESC LIMIT 1
+                """,
+                (run_id, task_id),
+            ).fetchone()
+        return self._integration_row_to_dict(row) if row else None
+
     def unlock_ready_tasks(self, run_id: str) -> list[str]:
         """Recompute PENDING/BLOCKED tasks based on dependency statuses; return newly READY task IDs."""
         newly_ready: list[str] = []
         with self._connect() as conn:
+            run_row = conn.execute("SELECT auto_integrate FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            require_merged = bool(run_row and run_row["auto_integrate"])
+            done_statuses = (
+                {TaskStatus.MERGED.value}
+                if require_merged
+                else {TaskStatus.APPROVED.value, TaskStatus.MERGED.value}
+            )
             rows = conn.execute("SELECT task_id, status FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
             status_map = {r["task_id"]: r["status"] for r in rows}
             dep_rows = conn.execute(
@@ -656,7 +778,7 @@ class ProjectDB:
                         for ds in dep_statuses
                     ):
                         new_status = TaskStatus.BLOCKED.value
-                    elif all(ds in {TaskStatus.APPROVED.value, TaskStatus.MERGED.value} for ds in dep_statuses):
+                    elif all(ds in done_statuses for ds in dep_statuses):
                         new_status = TaskStatus.READY.value
                     else:
                         new_status = TaskStatus.PENDING.value
@@ -678,8 +800,15 @@ class ProjectDB:
         tasks = self.list_tasks(run_id)
         if not tasks:
             return
+        run = self.get_run(run_id)
+        require_merged = bool(run and run.get("auto_integrate"))
+        done_statuses = (
+            {TaskStatus.MERGED.value}
+            if require_merged
+            else {TaskStatus.APPROVED.value, TaskStatus.MERGED.value}
+        )
         statuses = {t["status"] for t in tasks}
-        if all(s in {TaskStatus.APPROVED.value, TaskStatus.MERGED.value} for s in statuses):
+        if all(s in done_statuses for s in statuses):
             self.update_run_status(run_id, RunStatus.COMPLETED)
         elif TaskStatus.NEEDS_HUMAN.value in statuses:
             self.update_run_status(run_id, RunStatus.NEEDS_HUMAN)

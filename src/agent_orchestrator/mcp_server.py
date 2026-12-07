@@ -80,6 +80,7 @@ def orchestrator_submit_plan(
     base_branch: str | None = None,
     auto_review: bool | None = None,
     auto_rework: bool | None = None,
+    auto_integrate: bool | None = None,
 ) -> dict[str, Any]:
     """Validate a DAG task plan with scopes and persist a new orchestration run in SQLite."""
     return _get_orch().submit_plan(
@@ -89,6 +90,7 @@ def orchestrator_submit_plan(
         base_branch=base_branch,
         auto_review=auto_review,
         auto_rework=auto_rework,
+        auto_integrate=auto_integrate,
     )
 
 
@@ -253,6 +255,31 @@ def orchestrator_cancel_or_cleanup(
     )
 
 
+@mcp.tool()
+def orchestrator_integrate_task(
+    repo_path: str,
+    run_id: str,
+    task_id: str,
+    test_commands: list[list[str] | str] | None = None,
+    auto_rework: bool | None = None,
+) -> dict[str, Any]:
+    """Merge an APPROVED task branch into the run's integration branch and run integration tests."""
+    return _get_orch().integrate_task(
+        repo_path=repo_path,
+        run_id=run_id,
+        task_id=task_id,
+        test_commands=test_commands,
+        auto_rework=auto_rework,
+        async_mode=True,
+    )
+
+
+@mcp.tool()
+def orchestrator_get_delivery_report(repo_path: str, run_id: str) -> dict[str, Any]:
+    """Get final integration branch diff summary, merge readiness, and merge command."""
+    return _get_orch().get_delivery_report(repo_path=repo_path, run_id=run_id)
+
+
 @mcp.tool(meta=APP_ONLY_META)
 def app_list_runs(limit: int = 30) -> dict[str, Any]:
     """App-only: list orchestration runs across all tracked repositories."""
@@ -296,7 +323,7 @@ def app_task_action(
     reasoning_effort: str | None = None,
     delete_branch: bool = False,
 ) -> dict[str, Any]:
-    """App-only: perform dispatch/retry/cancel/approve/request_changes/cleanup/run_review from the board."""
+    """App-only: perform dispatch/retry/cancel/approve/request_changes/cleanup/run_review/integrate from the board."""
     return _get_orch().task_action(
         repo_path=repo_path,
         run_id=run_id,

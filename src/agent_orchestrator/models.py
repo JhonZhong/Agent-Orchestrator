@@ -153,3 +153,29 @@ class RawExecutionOutput:
     adapter_version: str
     command_argv: list[str] = field(default_factory=list)
     resolved_model: str = ""
+
+
+@dataclass
+class IntegrationOutcome:
+    """Result of merging a task branch into the run's integration branch and running tests."""
+
+    status: str  # MERGED | CONFLICT | TEST_FAILED | ERROR
+    source_branch: str
+    target_branch: str
+    pre_merge_sha: str = ""
+    merged_sha: str = ""
+    conflict_files: list[str] = field(default_factory=list)
+    test_results: list[dict[str, Any]] = field(default_factory=list)
+    error_message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "source_branch": self.source_branch,
+            "target_branch": self.target_branch,
+            "pre_merge_sha": self.pre_merge_sha,
+            "merged_sha": self.merged_sha,
+            "conflict_files": self.conflict_files,
+            "test_results": self.test_results,
+            "error_message": self.error_message,
+        }

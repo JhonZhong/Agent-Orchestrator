@@ -63,7 +63,7 @@ def ensure_git_exclude(repo_path: Path, entry: str = ".orchestrator/") -> None:
             fh.write(f"{prefix}{entry.strip()}\n")
 
 
-def _apply_project_env_config(repo_root: Path, worktree_path: Path) -> None:
+def apply_project_env_config(repo_root: Path, worktree_path: Path) -> None:
     """Apply optional project-level .agent-orchestrator.yaml environment hooks."""
     cfg_file = repo_root / ".agent-orchestrator.yaml"
     if not cfg_file.is_file():
@@ -106,12 +106,17 @@ def _apply_project_env_config(repo_root: Path, worktree_path: Path) -> None:
             subprocess.run(cmd, cwd=str(worktree_path), shell=True, check=True)
 
 
+def _apply_project_env_config(repo_root: Path, worktree_path: Path) -> None:
+    apply_project_env_config(repo_root, worktree_path)
+
+
 def create_worktree(
     repo_path: Path,
     base_branch: str,
     run_id: str,
     task_id: str,
     worktree_path: Path,
+    reset_branch: bool = False,
 ) -> str:
     """Create an isolated Git worktree and task branch, returning the branch name."""
     repo_root = ensure_git_repo(repo_path)
@@ -126,6 +131,10 @@ def create_worktree(
     branch_exists = (
         _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], check=False).returncode == 0
     )
+    if branch_exists and reset_branch:
+        _run_git(repo_root, ["branch", "-D", branch_name], check=False)
+        branch_exists = False
+
     if branch_exists:
         res = _run_git(repo_root, ["worktree", "add", str(worktree_path), branch_name], check=False)
         if res.returncode != 0:
@@ -141,7 +150,7 @@ def create_worktree(
 
     ensure_git_exclude(repo_root, ".orchestrator/")
     (worktree_path / ".orchestrator").mkdir(parents=True, exist_ok=True)
-    _apply_project_env_config(repo_root, worktree_path)
+    apply_project_env_config(repo_root, worktree_path)
     return branch_name
 
 

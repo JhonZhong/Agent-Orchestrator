@@ -5,6 +5,8 @@ reviewer_adapter: codex
 reviewer_model: null
 auto_review: false
 auto_rework: false
+auto_integrate: false
+auto_cleanup_merged: true
 max_concurrency: 2
 max_retries: 2
 wall_timeout_sec: 1200
